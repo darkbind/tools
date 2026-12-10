@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>Open in Obsidian</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0; padding: 40px 16px; text-align: center; background: #fff; color: #222; }
+  a.btn { display: inline-block; padding: 12px 20px; border-radius: 8px; background: #7c3aed; color: #fff; text-decoration: none; }
+  @media (prefers-color-scheme: dark) { body { background: #1e1e1e; color: #ddd; } }
+</style>
+</head>
+<body>
+<p id="msg">Opening Obsidian...</p>
+<p><a class="btn" id="go" href="#">Open in Obsidian</a></p>
+<script>
+  // Usage: /open/#vault=<vault>&file=<path in vault>  (any obsidian://open parameters)
+  // Everything after "#" stays in the browser and is never sent to the server.
+  var q = location.hash.slice(1);
+  if (!q) {
+    document.getElementById('msg').textContent = 'Nothing to open. Usage: /open/#vault=<vault>&file=<note>';
+    document.getElementById('go').style.display = 'none';
+  } else {
+    var target = 'obsidian://open?' + q;
+    document.getElementById('go').href = target;
+    location.replace(target);
+  }
+</script>
+</body>
+</html>
