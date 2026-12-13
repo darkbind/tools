@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#7c3aed">
+<title>Tap Time</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<style>
+  :root { --bg: #fff; --fg: #222; --muted: #777; --card: #f3f0fa; --accent: #7c3aed; --line: #ddd; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #1e1e1e; --fg: #ddd; --muted: #999; --card: #2a2633; --line: #333; } }
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0; padding: 24px 16px 48px; background: var(--bg); color: var(--fg); max-width: 560px; margin-inline: auto; }
+  h1 { font-size: 20px; margin: 0 0 16px; display: flex; justify-content: space-between; align-items: center; }
+  h1 a { font-size: 15px; font-weight: normal; }
+  a { color: var(--accent); }
+  .card { background: var(--card); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  #msg { font-size: 22px; font-weight: 600; }
+  #msg:empty { display: none; }
+  .big { font-size: 28px; font-weight: 700; }
+  .muted { color: var(--muted); font-size: 14px; }
+  button { font: inherit; padding: 10px 16px; border-radius: 8px; border: 0; background: var(--accent); color: #fff; cursor: pointer; }
+  button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+  button:disabled { opacity: .5; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+  ul { list-style: none; padding: 0; margin: 0; }
+  li { padding: 8px 0; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; gap: 8px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+  label { display: block; margin-top: 12px; font-size: 14px; color: var(--muted); }
+  input { font: inherit; width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+  code { word-break: break-all; font-size: 13px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+
+<!-- Main view -->
+<section id="main">
+  <h1>Tap Time <a href="#write">Tag writer</a></h1>
+  <div class="card" id="msgCard" hidden><div id="msg"></div>
+    <div class="row"><button class="secondary" id="undo" hidden>Undo</button></div>
+  </div>
+  <div class="card">
+    <div id="running"></div>
+    <div class="row"><button id="stop" hidden>Stop</button></div>
+  </div>
+  <div class="card">
+    <div id="syncInfo" class="muted"></div>
+    <div class="row"><button id="sync">Sync to Google Calendar</button><button class="secondary" id="export">Export JSON</button></div>
+    <div id="syncMsg" class="muted"></div>
+  </div>
+  <h2 style="font-size:16px">Recent</h2>
+  <ul id="list"></ul>
+</section>
+
+<!-- Tag writer view -->
+<section id="write" hidden>
+  <h1>Tag writer <a href="#">Back</a></h1>
+  <div class="card">
+    <label for="wTitle">Title</label><input id="wTitle" placeholder="Homework">
+    <label for="wType">Type</label><input id="wType" list="types" placeholder="work, chores, kids, ...">
+    <datalist id="types"></datalist>
+    <label for="wMax">Max tracking time (minutes)</label><input id="wMax" type="number" min="1" value="480">
+    <p class="muted">URL: <code id="wUrl"></code><br><span id="wSize"></span></p>
+    <div class="row"><button id="wWrite">Write activity tag</button><button class="secondary" id="wStop">Write STOP tag</button></div>
+    <div class="row"><button class="secondary" id="wRead">Read tag</button><button class="secondary" id="wCopy">Copy URL</button></div>
+    <p id="wMsg" class="big" style="font-size:18px"></p>
+  </div>
+  <p class="muted">Writing needs Chrome on Android. Without it: copy the URL and write it with the NFC Tools app (Write - Add record - URL).</p>
+</section>
+
+<script>
+// ---- Config ----------------------------------------------------------------
+// Google OAuth Web client ID (public, not a secret). Placeholder until created.
+const CLIENT_ID = 'PASTE_YOUR_CLIENT_ID.apps.googleusercontent.com';
+const SCOPE = 'https://www.googleapis.com/auth/calendar.app.created';
+const CALENDAR_NAME = 'Time tracking';
+const DEFAULT_MAX = 480;            // minutes, used when a tag has no max
+const NTAG213_BYTES = 144;          // usable memory of the common small sticker
+const COLORS = { work: '9', chores: '10', kids: '6', other: '8' }; // Calendar event colorIds
+const SWATCH = { 1:'#7986cb',2:'#33b679',3:'#8e24aa',4:'#e67c73',5:'#f6bf26',6:'#f4511e',7:'#039be5',8:'#616161',9:'#3f51b5',10:'#0b8043',11:'#d50000' };
+
+// ---- Storage (localStorage, prefix tt.) ------------------------------------
+const $ = id => document.getElementById(id);
+function load(key, def) { try { return JSON.parse(localStorage.getItem(key)) ?? def; } catch { return def; } }
+function save(key, val) { localStorage.setItem(key, JSON.stringify(val)); }
+let entries = load('tt.entries', []);
+let settings = load('tt.settings', {});
+const saveEntries = () => save('tt.entries', entries);
+
+// ---- Helpers ---------------------------------------------------------------
+const newId = () => crypto.randomUUID().replace(/-/g, '');     // hex = valid Calendar event id
+const running = () => entries.find(e => !e.end);
+const colorOf = type => COLORS[type] || String(1 + [...type].reduce((s, c) => s + c.codePointAt(0), 0) % 11);
+const fmtTime = iso => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const fmtDate = iso => new Date(iso).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' });
+function fmtDur(ms) { const m = Math.max(0, Math.round(ms / 60000)); return Math.floor(m / 60) + 'h ' + String(m % 60).padStart(2, '0') + 'm'; }
+
+// Running entry longer than its max -> end = start + max (applied whenever the app runs)
+function applyCap(now = Date.now()) {
+  const r = running();
+  if (r && now - Date.parse(r.start) > r.max * 60000) {
+    r.end = new Date(Date.parse(r.start) + r.max * 60000).toISOString();
+    r.autoStopped = true;
+    saveEntries();
+  }
+}
+
+function stopRunning(now) {
+  const r = running();
+  if (r) r.end = new Date(now).toISOString();
+  return r;
+}
+
+// ---- Tap handling ----------------------------------------------------------
+let undoSnapshot = null, undoTimer = null;
+
+function handleTap(params) {
+  const now = Date.now();
+  const before = JSON.stringify(entries);
+  applyCap(now);
+  let text;
+  if (params.has('stop')) {
+    const r = stopRunning(now);
+    text = r ? `${r.title} stopped - ${fmtDur(now - Date.parse(r.start))}` : 'Nothing running';
+  } else {
+    const title = (params.get('a') || '').trim();
+    if (!title) { showMsg('Unknown tag'); return; }
+    const type = (params.get('type') || 'other').trim().toLowerCase() || 'other';
+    const max = parseInt(params.get('max'), 10) > 0 ? parseInt(params.get('max'), 10) : DEFAULT_MAX;
+    const r = running();
+    if (r && r.title === title && r.type === type) {
+      text = `${title} already running since ${fmtTime(r.start)}`;
+    } else {
+      const stopped = stopRunning(now);
+      entries.push({ id: newId(), title, type, max, start: new Date(now).toISOString(), end: null, autoStopped: false, syncedAt: null });
+      text = `${title} started ${fmtTime(new Date(now).toISOString())}` + (stopped ? ` (${stopped.title} stopped)` : '');
+    }
+  }
+  saveEntries();
+  if (navigator.vibrate) navigator.vibrate(80);
+  showMsg(text, JSON.stringify(entries) !== before ? before : null);
+}
+
+function showMsg(text, snapshot = null) {
+  $('msgCard').hidden = false;
+  $('msg').textContent = text;
+  undoSnapshot = snapshot;
+  $('undo').hidden = !snapshot;
+  clearTimeout(undoTimer);
+  if (snapshot) undoTimer = setTimeout(() => { $('undo').hidden = true; undoSnapshot = null; }, 10000);
+}
+
+$('undo').onclick = () => {
+  if (!undoSnapshot) return;
+  entries = JSON.parse(undoSnapshot); saveEntries();
+  showMsg('Undone');
+  render();
+};
+
+$('stop').onclick = () => { handleTap(new URLSearchParams('stop')); render(); };
+
+// ---- Rendering -------------------------------------------------------------
+function render() {
+  applyCap();
+  const r = running();
+  $('running').innerHTML = '';
+  if (r) {
+    const big = document.createElement('div'); big.className = 'big'; big.textContent = r.title;
+    const sub = document.createElement('div'); sub.className = 'muted';
+    sub.textContent = `${r.type} - since ${fmtTime(r.start)} - ${fmtDur(Date.now() - Date.parse(r.start))} (max ${fmtDur(r.max * 60000)})`;
+    $('running').append(big, sub);
+  } else {
+    $('running').innerHTML = '<div class="big">Nothing running</div><div class="muted">Tap an NFC tag to start.</div>';
+  }
+  $('stop').hidden = !r;
+
+  const pending = entries.filter(e => e.end && !e.syncedAt).length;
+  $('syncInfo').textContent = `${pending} entr${pending === 1 ? 'y' : 'ies'} not synced` +
+    (settings.lastSync ? ` - last sync ${fmtDate(settings.lastSync)} ${fmtTime(settings.lastSync)}` : ' - never synced');
+
+  const list = $('list'); list.innerHTML = '';
+  entries.slice(-30).reverse().forEach(e => {
+    const li = document.createElement('li');
+    const left = document.createElement('span');
+    const dot = document.createElement('span'); dot.className = 'dot'; dot.style.background = SWATCH[colorOf(e.type)];
+    left.append(dot, `${e.title} `);
+    const t = document.createElement('span'); t.className = 'muted'; t.textContent = e.type; left.append(t);
+    const right = document.createElement('span'); right.className = 'muted';
+    right.textContent = `${fmtDate(e.start)} ${fmtTime(e.start)}-${e.end ? fmtTime(e.end) : 'now'}` +
+      (e.end ? ` ${fmtDur(Date.parse(e.end) - Date.parse(e.start))}` : '') +
+      (e.autoStopped ? ' auto' : '') + (e.syncedAt ? ' ✓' : '');
+    li.append(left, right); list.append(li);
+  });
+}
+
+// ---- Sync to Google Calendar -----------------------------------------------
+let tokenClient = null, token = null, tokenExp = 0, pendingSync = false;
+
+function initGis() {
+  if (CLIENT_ID.startsWith('PASTE_')) return;
+  tokenClient = google.accounts.oauth2.initTokenClient({
+    client_id: CLIENT_ID, scope: SCOPE,
+    callback: resp => {
+      if (resp.error) { $('syncMsg').textContent = 'Sign-in failed: ' + resp.error; return; }
+      token = resp.access_token; tokenExp = Date.now() + (resp.expires_in - 60) * 1000;
+      if (pendingSync) { pendingSync = false; sync(); }
+    },
+    error_callback: err => { $('syncMsg').textContent = 'Sign-in cancelled (' + (err.type || 'error') + ')'; }
+  });
+}
+
+async function api(method, path, body) {
+  const res = await fetch('https://www.googleapis.com/calendar/v3' + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  return res;
+}
+
+$('sync').onclick = () => {
+  if (CLIENT_ID.startsWith('PASTE_')) { $('syncMsg').textContent = 'No Google client ID configured yet (CLIENT_ID in index.html).'; return; }
+  if (!navigator.onLine) { $('syncMsg').textContent = 'Offline - entries stay on the phone, try again later.'; return; }
+  if (!tokenClient) { $('syncMsg').textContent = 'Google sign-in not loaded yet, try again in a moment.'; return; }
+  if (token && Date.now() < tokenExp) return sync();
+  pendingSync = true;
+  tokenClient.requestAccessToken();   // must run inside the click for the pop-up
+};
+
+async function sync() {
+  applyCap();
+  const todo = entries.filter(e => e.end && !e.syncedAt);
+  $('sync').disabled = true;
+  try {
+    if (!settings.calendarId) {
+      const res = await api('POST', '/calendars', { summary: CALENDAR_NAME, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone });
+      if (!res.ok) throw new Error('Creating calendar failed: HTTP ' + res.status);
+      settings.calendarId = (await res.json()).id; save('tt.settings', settings);
+    }
+    let done = 0;
+    for (const e of todo) {
+      $('syncMsg').textContent = `Syncing ${done + 1}/${todo.length} ...`;
+      const res = await api('POST', `/calendars/${encodeURIComponent(settings.calendarId)}/events`, {
+        id: e.id, summary: e.title, colorId: colorOf(e.type),
+        description: `type: ${e.type}` + (e.autoStopped ? `\nauto-stopped at max ${e.max} min` : ''),
+        start: { dateTime: e.start }, end: { dateTime: e.end }
+      });
+      if (res.status === 404) { delete settings.calendarId; save('tt.settings', settings); throw new Error('Calendar not found (deleted?) - press Sync again to create a new one'); }
+      if (!res.ok && res.status !== 409) throw new Error('HTTP ' + res.status + ' for ' + e.title);  // 409 = already synced before
+      e.syncedAt = new Date().toISOString(); saveEntries(); done++;
+    }
+    settings.lastSync = new Date().toISOString(); save('tt.settings', settings);
+    $('syncMsg').textContent = `Synced ${done} entr${done === 1 ? 'y' : 'ies'} to "${CALENDAR_NAME}".`;
+  } catch (err) {
+    if (String(err.message).includes('HTTP 401')) token = null;
+    $('syncMsg').textContent = 'Sync stopped: ' + err.message;
+  } finally {
+    $('sync').disabled = false; render();
+  }
+}
+
+$('export').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify({ entries, settings }, null, 2)], { type: 'application/json' }));
+  a.download = `tap-time-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+};
+
+// ---- Tag writer --------------------------------------------------------------
+const baseUrl = location.origin + location.pathname;
+let types = load('tt.types', ['work', 'chores', 'kids']);
+
+function tagSize(url) { return new TextEncoder().encode(url.replace(/^https:\/\//, '')).length + 9; } // + NDEF/TLV overhead
+function writerUrl() {
+  const p = new URLSearchParams({ a: $('wTitle').value.trim(), type: $('wType').value.trim().toLowerCase() || 'other' });
+  const max = parseInt($('wMax').value, 10);
+  if (max > 0 && max !== DEFAULT_MAX) p.set('max', max);
+  return baseUrl + '?' + p;
+}
+function updateWriter() {
+  const url = writerUrl(), size = tagSize(url);
+  $('wUrl').textContent = url;
+  $('wSize').textContent = `${size} of ${NTAG213_BYTES} bytes (NTAG213)` + (size > NTAG213_BYTES ? ' - too long, shorten the title or use an NTAG215' : '');
+  $('types').innerHTML = '';
+  types.forEach(t => { const o = document.createElement('option'); o.value = t; $('types').append(o); });
+}
+['wTitle', 'wType', 'wMax'].forEach(id => $(id).oninput = updateWriter);
+
+async function writeTag(url) {
+  if (!('NDEFReader' in window)) { $('wMsg').textContent = 'Web NFC not available here - use Chrome on Android, or copy the URL.'; return; }
+  try {
+    $('wMsg').textContent = 'Hold the tag to the back of the phone ...';
+    await new NDEFReader().write({ records: [{ recordType: 'url', data: url }] });
+    $('wMsg').textContent = 'Tag written ✓';
+    if (navigator.vibrate) navigator.vibrate(80);
+  } catch (err) { $('wMsg').textContent = 'Write failed: ' + err.message; }
+}
+
+$('wWrite').onclick = () => {
+  if (!$('wTitle').value.trim()) { $('wMsg').textContent = 'Title is missing'; return; }
+  const type = $('wType').value.trim().toLowerCase() || 'other';
+  if (!types.includes(type)) { types.push(type); save('tt.types', types); }
+  writeTag(writerUrl());
+};
+$('wStop').onclick = () => writeTag(baseUrl + '?stop');
+$('wCopy').onclick = () => navigator.clipboard.writeText(writerUrl()).then(() => $('wMsg').textContent = 'URL copied');
+$('wRead').onclick = async () => {
+  if (!('NDEFReader' in window)) { $('wMsg').textContent = 'Web NFC not available here.'; return; }
+  const ctrl = new AbortController(), reader = new NDEFReader();
+  try {
+    await reader.scan({ signal: ctrl.signal });
+    $('wMsg').textContent = 'Hold the tag to the phone ...';
+    reader.onreading = ev => {
+      const urls = ev.message.records.filter(r => r.recordType === 'url').map(r => new TextDecoder().decode(r.data));
+      $('wMsg').textContent = urls.length ? 'Tag: ' + urls.join(', ') : 'Tag has no URL record';
+      ctrl.abort();
+    };
+  } catch (err) { $('wMsg').textContent = 'Read failed: ' + err.message; }
+};
+
+// ---- Routing + start -------------------------------------------------------
+function route() {
+  const w = location.hash === '#write';
+  $('main').hidden = w; $('write').hidden = !w;
+  if (w) updateWriter(); else render();
+}
+window.addEventListener('hashchange', route);
+
+const params = new URLSearchParams(location.search);
+if (location.search) {
+  handleTap(params);
+  history.replaceState(null, '', location.pathname + location.hash);  // reload / back must not count again
+}
+route();
+setInterval(() => { if (!$('main').hidden) render(); }, 30000);
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+<script src="https://accounts.google.com/gsi/client" async defer onload="initGis()"></script>
+</body>
+</html>
